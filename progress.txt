@@ -1,0 +1,343 @@
+# Fluentify — Progress
+
+## Session handoff (2026-05-20, sessão T13 fechada — MVP funcional)
+
+**Phases 1-13 COMPLETE.** T13 (Real-Mac smoke test) assinado pelo utilizador como MVP funcional. Próxima fase: T14 (Voice Input PRD) ou T15 (User Glossary PRD) — ambas precisam de PRD escrito antes de implementar.
+
+State atómico para retomar:
+- **Repo:** sem `.git`. Setup Matt Pocock skills feito (ver AGENTS.md, docs/agents/).
+- **Toolchain:** Xcode 26.5.0 em `/Applications/Xcode-26.5.0.app`; `xcode-select -p` aponta lá; Swift 6.3.2.
+- **Ollama:** versão 0.24.0 em `localhost:11434`; modelo `tower-plus-9b:latest` registado. Atenção: no macOS o daemon respawna via launchd/Ollama.app/Homebrew — `killall ollama` não chega para o matar para smoke tests; usar `brew services stop ollama` + `pkill -9 -f ollama`.
+- **Test suite:** 58 verdes — corre `swift test`. Quebra alguma coisa = parar e diagnosticar antes de continuar.
+- **App:** corre com `swift run FluentifyApp` (janela SwiftUI + menu-bar status item; ainda sem `.app` distribuível bundled). Warm-up automático no launch.
+- **Módulos implementados:** OllamaClient (com `warmUp()` + FluentifyError {ollamaUnreachable, modelNotPulled, midStreamCrash, contextLimitExceeded}), FluentifyCore (SourceLanguageDetector + DebouncedInput + ColdStartGate + Typography + TranslationViewModel com errorMessage + dismiss() + warmUp() + isTranslating + sticky empty-input picker + cache last translated input), PromptLab, FluentifyApp (TranslationPanelView responsive + adaptive typography + MenuBarController + shortcuts popover).
+
+Padrão de trabalho estabelecido:
+- Sequência por tracer (T1, T2, ...). Cada tracer é uma fase em `progress.txt`.
+- TDD vertical: 1 test (RED) → impl mínima (GREEN) → próximo. Refactor quando todos verdes.
+- HITL fases (T1 system prompt iteration, T13 smoke test final) precisam do utilizador presente.
+- Bug descoberto em smoke test = pode mergir com fase actual (T5+T6, T7, T13 inline x10).
+
+
+
+## Inbox
+
+- [ ] Incremental sentence-level translation — descoberta em T13: live-streaming actual re-traduz o input inteiro a cada keystroke estável (debounce 200 ms). Custa compute redundante, força KV-cache rebuild no Tower+ (descoberto em T2), drena bateria, e dá flicker visual. Fix táctico embarcado em T13 (skip se trimmed input não mudou). Solução estrutural: segmentar input por frases (`. ! ?`), lockar tradução das frases fechadas, só re-translatar a frase em curso. Edge cases conhecidos: abreviaturas (Sr., Dr.), reticências, aspas, vírgulas que delimitam orações. Pode ser nova Phase 14 ou empurrado para v2 se não doer no uso real.
+- [ ] Decidir tecla PTT default (Fn vs ⌥ vs configurável) — needs-info, depende de viabilidade de captura via NSEvent local
+- [x] [BLOCKER] Instalar Xcode completo — RESOLVIDO. Xcode 26.5.0 instalado via `xcodes`, `xcode-select` aponta para `/Applications/Xcode-26.5.0.app/Contents/Developer`. `swift test` funciona.
+- [ ] Botão "Copy" deve respeitar a selecção do output (se há texto seleccionado, copia só essa parte; senão copia tudo). Hoje copia sempre tudo. `⌘C` standard com selecção já funciona via .textSelection(.enabled). Requer ler estado da selecção do TextEditor/Text — em SwiftUI puro não trivial, possivelmente precisa de NSTextView wrapper.
+- [ ] Slang/idiomatic translation gap — exemplo concreto: "Ena pah com um catano!" → "Enough with a katana!" (literal incorrecto). Tower+ não conhece slang regional PT-PT. Justifica Phase 15 (User Glossary) como must-have. Considerar também Phase futura "Two-Pass Pipeline" como solução estrutural. Workaround interino: utilizador aprende que idioms regionais não vão funcionar com Tower+ standalone.
+- [x] Detector misclassifica PT curto sem acentos — exemplo "Concordo plenamente!" → detectava EN, Tower+ confuso. FIXED em T7 smoke-test follow-up: adicionadas regras morfológicas (-mente +2, -ção/-cao +2, -ando/-endo/-indo +1) e verbos 1ª pessoa comuns (concordo, gosto, prefiro, ...) ao lexicon. 6 novos casos no table-driven test passam.
+- [x] UI sem forma de forçar direcção quando detector falha — FIXED: ViewModel ganhou sourceOverride + swapDirection() + clearDirectionOverride(); UI ganhou botão swap junto ao header com badge "manual" quando override está activo.
+
+## Phase 1: T1 — Foundation: bare Ollama chain
+STATUS: COMPLETE
+Type: HITL
+Blocked by: None
+PRD: docs/prds/live-streaming-translation.md
+Stories: 6 (partial), 7, 8, 28
+
+What to build: End-to-end mínimo. Janela SwiftUI nua com input hardcoded ("Hello, can you ping me?"), botão "Translate", e área de output. Click → POST a localhost:11434 (Tower-Plus-9B via Ollama) → mostra resposta completa. Sem streaming, sem detector, sem debounce. Foco: lock-down do prompt format para Tower+ e validar qualidade PT-PT.
+
+- [x] OllamaClient module existe com método `translate(input, source, target) → String` (não-streaming, formato Tower+ Unbabel)
+- [x] [agent] OllamaClient tem testes unitários (4 testes: returnsAssistantContent, returnsEmptyString, requestBodyContainsTowerPlusFormattedUserMessage, towerPlusPromptProducesExpectedFormat)
+- [x] PromptLab executable iterável com snippets curados contra Ollama+Tower+ real
+- [x] Tower-Plus-9B Q5_K_M pulled e configurado com Modelfile (template Gemma 2 + stop tokens + temperature 0.1)
+- [x] Validação HITL: 5 snippets EN↔PT produzem PT-PT excelente (subjuntivo, vocabulário PT-PT, sem PT-BR-ismos), latência média 589ms
+- [x] App SwiftUI lança e mostra janela com input area + botão + output area  ← deferido para T11 (não precisa de UI para T1; PromptLab cumpriu o papel)
+
+Discoveries durante T1 (cristalizadas em CONTEXT.md):
+- Tower-Plus-9B tem 8192 tokens de contexto, NÃO 32k (research estava errado)
+- Tower+ é fine-tune do Gemma 2; expecta prompt format Unbabel-specific numa single user message; não aceita role:"system"
+- Modelo pulled via mradermacher mirror (HF), tag Q5_K_M, registado como `tower-plus-9b:latest`
+- Modelfile com TEMPLATE Gemma 2 + stop tokens é obrigatório, senão /api/chat dá HTTP 500 silenciosos
+
+## Phase 2: T2 — Token streaming
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 1 (T1)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 4
+
+What to build: Converte OllamaClient de "espera resposta completa" para NDJSON streaming. Tokens aparecem incrementais na output area à medida que Ollama os produz.
+
+- [x] [agent] OllamaClient.translate retorna `AsyncThrowingStream<String, Error>` em vez de async throws -> String
+- [x] [agent] UI (PromptLab) faz binding ao stream e appenda tokens conforme chegam
+- [x] [agent] Testes de OllamaClient cobrem NDJSON parsing (single delta, multiple deltas in order, only-done-no-content)
+- [x] Demo (PromptLab): traduzir frase longa mostra render token-a-token visível
+- [x] Todos os testes anteriores continuam verdes (5 testes no total)
+
+Discoveries durante T2:
+- Ollama streaming é NDJSON (newline-delimited JSON), não SSE (PRD/CONTEXT.md diziam SSE — corrigir mais tarde se relevante)
+- URLSession.bytes(for:).lines parse linha-a-linha funciona limpo para isto
+- Tower+ warm: first-token ~190ms, total snippet ~500-700ms — alinhado com PRD
+- Cold start observado: ~5s first-token na primeira inferência depois do modelo descarregar de RAM
+- Tower+ não faz KV cache reuse entre requests por default → cada new request paga ~180ms de prompt processing (relevante para T5 Live Streaming)
+
+## Phase 3: T3 — User-typed input + manual trigger
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 2 (T2)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 1
+
+What to build: Substitui input hardcoded por TextField editável. Source/target languages continuam hardcoded (EN→PT). Botão "Translate" ainda existe.
+
+- [x] [agent] Adicionar TranslatorProtocol ao OllamaClient para testabilidade do ViewModel
+- [x] [agent] Adicionar library target FluentifyCore + executable target FluentifyApp ao Package.swift
+- [x] [agent] Implementar TranslationViewModel (@Observable, @MainActor) com inputText/outputText state e translate() method
+- [x] [agent] 3 testes ViewModel verdes: accumulates stream, doesn't call translator on empty input, clears output before re-streaming
+- [x] [agent] SwiftUI casca: WindowGroup + TranslationPanelView com TextEditor + botão Translate + output area + botão Copy output
+- [x] [agent] Decisão documentada: input vazio (após trim de whitespace) = no-op silencioso (não envia request, output fica vazio)
+- [x] [agent] FluentifyApp executable compila
+- [x] [agent] 5 testes OllamaClient anteriores continuam verdes
+- [x] Smoke test manual: utilizador correu `swift run FluentifyApp`, validou layout (input/output side-by-side, botões à direita) e funcionalidade
+- [x] Tweaks pós-smoke-test: re-layout side-by-side, toast "Copied to clipboard" via .topTrailing overlay com .fixedSize para não truncar
+
+## Phase 4: T4 — Source Language Detection
+STATUS: INCOMPLETE
+Type: AFK
+Blocked by: Phase 3 (T3)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 6, 7, 8, 24, 25, 26
+
+What to build: Adicionar SourceLanguageDetector (heurística pura PT/EN). Sobre cada translate, detecta língua, deriva target como a outra, mostra badge "PT"/"EN" próximo do input. Direcção de tradução fica automática. Robusto a PT sem acentos (keyboard EN-style do utilizador).
+
+- [x] [agent] SourceLanguageDetector module retorna `.pt` ou `.en` para input dado
+- [x] [agent] Heurística usa caracteres acentuados (peso 2), digrafos `lh`/`nh` (peso 2), function-words PT (peso 1), pronomes/verbos/adverbios PT com variantes accent-less (peso 1), function-words EN (peso 1)
+- [x] [agent] Testes table-driven cobrem 13 casos: PT-PT com acentos, PT-BR com acentos, EN claro, ambíguo, code-switching, vazio, só pontuação, PT sem acentos (5 variantes)
+- [x] [agent] UI mostra direcção detectada (`EN → PT-PT` / `PT-PT → EN`) no header, actualiza com cada keystroke do input
+- [x] [agent] Tradução flui na direcção correcta baseada na detecção (ViewModel test `test_translateUsesDetectedDirection`)
+- [x] [agent] PT-BR no input rota para `.pt` e traduz para EN; output PT continua sempre PT-PT (Tower+ enforced)
+- [x] [agent] FluentifyApp compila clean; 14 testes verdes (5 OllamaClient + 4 Detector + 5 ViewModel)
+- [ ] Smoke test manual: `swift run FluentifyApp`, escrever EN → ver header "EN → PT-PT" + tradução PT, escrever PT (com e sem acentos) → ver header "PT-PT → EN" + tradução EN
+
+## Phase 5+6: T5+T6 — Live Streaming + Cancellation (merged)
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 4 (T4)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 2, 3, 5
+
+What to build: Remove o botão "Translate". Tradução dispara automaticamente 200ms após estabilização do input. Mudar input mid-stream cancela tradução em flight. Mergidos porque T5 sozinho produz output com interleaving (bug observado no smoke test).
+
+- [x] [agent] Botão "Translate" removido da UI; substituído por hint "Live — translation updates as you type"
+- [x] [agent] DebouncedInput module: update/flush/cancel, dispara após `debounce` (default 200ms, configurável via init)
+- [x] [agent] Testes DebouncedInput (4): firesOnStableAfterDebounceWindow, collapsesRapidUpdatesIntoSingleFireWithLatestText, flushFiresImmediatelyWithLatestText, cancelDiscardsPendingFire
+- [x] [agent] TranslationViewModel integra DebouncedInput: setting `inputText` triggera translate auto após debounce
+- [x] [agent] Cancellation: novo translate cancela Task da anterior. Generation counter assegura que deltas tardios da Task anterior não poluem outputText mesmo se chegarem depois da nova Task ter limpado
+- [x] [agent] Testes ViewModel (3 novos): typingTriggersTranslateAfterDebounce, rapidKeystrokesCollapseToSingleTranslate, newInputMidStreamReplacesOldOutputCleanly (este último captura exactamente o bug "And nowAnd now what...")
+- [x] [agent] OllamaClient unit test para cancellation: `test_cancellingTheConsumerTaskCancelsTheUnderlyingRequest` confirma que Task.cancel() propaga até `URLProtocol.stopLoading()` (não fica conexão em flight)
+- [x] [agent] FluentifyApp compila clean; 22 testes verdes (6 OllamaClient + 4 DebouncedInput + 4 Detector + 8 ViewModel)
+- [x] Smoke test inicial encontrou bug (interleaving "And nowAnd now what..."); fix aplicado e validado via `test_newInputMidStreamReplacesOldOutputCleanly`
+
+## Phase 7: T7 — Cold Start UX
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 6 (T6)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 10, 11, 12
+
+What to build: Implementar ColdStartGate. Primeira translation request após launch bloqueia input field com indicador "A preparar modelo...". Desbloqueia quando primeiro token é recebido.
+
+- [x] [agent] ColdStartGate module @Observable expõe `isWarm` (latches) e `isInColdStart` (true só durante warming da primeira request)
+- [x] [agent] TranslationViewModel marca `gate.markRequestStarted()` antes do streaming e `gate.markFirstTokenReceived()` no primeiro delta
+- [x] [agent] UI: TextEditor disabled + opacity 0.5 quando `gate.isInColdStart`; ZStack no output column mostra ProgressView + "Preparing model…" sobre o output area
+- [x] [agent] Hint pequeno em baixo do input muda para "Preparing model… first translation can take 5–15 s" durante cold start
+- [x] [agent] Indicador só durante primeira request; requests seguintes streamam directamente (validado por `test_isInColdStart_onlyDuringFirstWarmingPhase` e `test_coldStartGateLatchesAfterFirstTranslation`)
+- [x] [agent] Sem timeout — spinner indefinido (por ADR/CONTEXT)
+- [x] [agent] 27 testes verdes (6 OllamaClient + 4 DebouncedInput + 4 Detector + 4 ColdStartGate + 9 ViewModel)
+- [x] Smoke test: cold start visualmente confirmado; durante a primeira call descobriu-se 2 bugs adicionais (detector misclassifying "Concordo plenamente!" + falta de manual override) — ambos resolvidos na mesma fase. Ver entradas Inbox.
+
+## Phase 8: T8 — Error UX: Ollama unreachable / model not pulled
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 7 (T7)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 17, 18, 20
+
+What to build: Mapear erros do OllamaClient para mensagens accionáveis com comandos exactos. Output area mostra erro em vez de tradução. Sem retry automático.
+
+- [x] [agent] OllamaClient mapeia qualquer URLError ao conectar (cannotConnectToHost, timedOut, cannotFindHost, etc.) → erro `FluentifyError.ollamaUnreachable`
+- [x] [agent] OllamaClient mapeia HTTP 404 → erro `FluentifyError.modelNotPulled`
+- [x] [agent] TranslationViewModel propaga FluentifyError via `errorMessage: String?` (limpa a cada nova request, ignora CancellationError, destrava ColdStartGate via `markRequestFailed()`)
+- [x] [agent] ColdStartGate ganhou `markRequestFailed()` — sai de cold-start sem latchar warm (retry continua a ser cold)
+- [x] [agent] UI strings (English, expostas via `FluentifyError.userFacingMessage`):
+        - "Ollama is not running. Start it with `ollama serve` in a terminal." (unreachable)
+        - "Model Tower-Plus-9B not installed. Run `ollama pull unbabel/tower-plus-9b`." (not pulled)
+- [x] [agent] TranslationPanelView mostra banner laranja abaixo das colunas quando `viewModel.errorMessage != nil`
+- [x] [agent] Testes (8 novos, 37 verdes no total):
+        - OllamaClient: throwsOllamaUnreachable_whenConnectionRefused, throwsOllamaUnreachable_forAnyURLErrorAtConnectionTime, throwsModelNotPulled_whenOllamaReturns404
+        - ViewModel: surfacesOllamaUnreachableAsErrorMessage, surfacesModelNotPulledAsErrorMessage, clearsErrorMessage_whenNextTranslationSucceeds, failingRequestExitsColdStartWithoutLatchingWarm
+        - ColdStartGate: markRequestFailedExitsColdStartWithoutLatchingWarm
+- [x] Smoke test:
+        - Unreachable: `killall ollama` não chegou (launchd respawn). Killing via `brew services stop ollama` + `pkill -9 -f ollama` confirmou banner "Ollama is not running…".
+        - ModelNotPulled: validado apontando OllamaClient para um modelo inexistente (`OllamaClient(model: "ghost-model-9000")`) — banner "Model Tower-Plus-9B not installed…" aparece como esperado.
+
+Discoveries durante T8:
+- URLError.cannotConnectToHost sozinho NÃO chega — connection refused pode surfacear como timedOut, cannotFindHost, networkConnectionLost dependendo do timing. Mapping foi alargado para `catch is URLError`.
+- ColdStartGate tinha de ganhar exit-path sem latch warm; doutro modo input ficava bloqueado após erro.
+- Ollama no macOS é frequentemente managed por launchd/Homebrew/Ollama.app — `killall ollama` por si só NÃO mata por completo. Documentar para smoke tests futuros.
+
+## Phase 9: T9 — Mid-stream crash handling
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 8 (T8)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 19
+
+What to build: Quando NDJSON stream cai a meio de tradução, manter output parcial visível e mostrar banner accionável.
+
+- [x] [agent] OllamaClient distingue mid-stream connection loss de initial connection failure: erros lançados durante iteração de `bytes.lines` → `FluentifyError.midStreamCrash`; erros antes/no `bytes(for:)` → `.ollamaUnreachable` (T8)
+- [x] [agent] Stream também lança `.midStreamCrash` se terminar sem `done:true` (Ollama corta a meio sem erro explícito)
+- [x] [agent] CancellationError é catched explicitamente e re-thrown (não confundido com mid-stream crash) — preserva semântica de cancellation para preempção por nova request
+- [x] [agent] FluentifyError.midStreamCrash ganhou `userFacingMessage = "Translation interrupted. Try again."`
+- [x] [agent] TranslationViewModel preserva `outputText` parcial no catch do `FluentifyError` (não há reset explícito — o existente catch só altera errorMessage + gate.markRequestFailed)
+- [x] [agent] Próximo setInput descarta partial via `consumeStream` (`outputText = ""` + `errorMessage = nil` no início de cada Translation Request)
+- [x] [agent] UI banner laranja existente reusa-se automaticamente — sem mudanças em TranslationPanelView
+- [x] [agent] Testes (2 novos, 39 verdes no total):
+        - OllamaClient: throwsMidStreamCrash_whenConnectionDropsAfterPartialDelivery (MockURLProtocol extendido com `midStreamStub` para entregar partial body + falhar via DispatchQueue async)
+        - ViewModel: preservesPartialOutput_whenMidStreamCrash (PartialThenCrashingTranslator helper)
+- [x] Smoke test manual: matar Ollama com `pkill -9 -f ollama` mid-stream reproduziu o banner "Translation interrupted. Try again." com partial output preservado
+
+## Phase 10: T10 — Oversize input check
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 8 (T8)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 21
+
+What to build: Pre-flight check no OllamaClient — se input excede cap conservador, salta HTTP e propaga erro accionável.
+
+- [x] [agent] OllamaClient ganhou `maxInputCharacters: Int` (default 16 000) injectável; pre-flight no início de `translate(...)` lança `FluentifyError.contextLimitExceeded` antes de qualquer URLSession call
+- [x] [agent] FluentifyError.contextLimitExceeded com `userFacingMessage = "Text too long. Split it into smaller pieces."`
+- [x] [agent] Threshold: 16 000 chars ≈ 4 000 input tokens (chars/4 heuristic). Documentado em `OllamaClient.defaultMaxInputCharacters`. Tower+ tem 8192-token window; orçamento é prompt overhead (~30) + input (~4 000) + output (~4 000 para EN→PT)
+- [x] [agent] UI banner reusa-se automaticamente (errorMessage path existente)
+- [x] [agent] Teste novo (40 verdes no total): throwsContextLimitExceeded_forOversizeInputWithoutHittingNetwork — verifica que `MockURLProtocol.capturedRequestBody == nil` após oversize input
+- [x] Smoke test manual: colar texto >16 000 chars no painel reproduziu o banner "Text too long. Split it into smaller pieces." sem latência
+- [x] UI extra (pós-smoke-test): contador "N / 16000" abaixo do input column. Vira laranja quando N > limit. Lê `OllamaClient.defaultMaxInputCharacters` directamente para ficar sempre sync com a constraint real.
+
+## Phase 11: T11 — MenuBarExtra + window lifecycle
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 3 (T3) — pode iniciar em paralelo a T4+
+PRD: docs/prds/live-streaming-translation.md
+Stories: 22, 23
+
+What to build: Adicionar status item à menu bar. Só ícone, left-click abre/foca o Translation Panel. App menu standard + ⌘Q sai. Sem hotkey global (por ADR 0003).
+
+Implementação: usado `NSStatusItem` (AppKit) em vez de SwiftUI `MenuBarExtra` porque este último sempre abre menu ou popover ao clicar — não suporta single-click action puro. Ficheiro: Sources/FluentifyApp/MenuBarController.swift.
+
+- [x] [agent] Status item registado com ícone (`character.bubble` SF Symbol)
+- [x] [agent] Click esquerdo no ícone: `NSApp.activate` + `window.makeKeyAndOrderFront` mostra/foca painel
+- [x] [agent] Reabertura após fechar funciona via strong-ref ao `NSWindow` + `isReleasedWhenClosed = false`
+- [x] [agent] App menu standard (File, Edit, Window) com items default — fornecido por SwiftUI
+- [x] [agent] ⌘Q sai da app
+- [x] Demo: smoke test confirmou reabrir após fechar funciona
+- [x] Desvio do plano original: adicionado right-click dropdown com "Quit Fluentify" (`NSApp.terminate`). Spec original dizia "sem menu right-click" mas pedido pelo user durante implementação para ter saída explícita.
+
+## Phase 12: T12 — Output copy + Esc/⌘W dismissal
+STATUS: COMPLETE
+Type: AFK
+Blocked by: Phase 11 (T11)
+PRD: docs/prds/live-streaming-translation.md
+Stories: 13, 14, 15, 16
+
+What to build: ⌘C copia última tradução completa para clipboard. Esc cancela request in-flight e fecha painel. ⌘W comporta-se como Esc.
+
+Implementação: shortcuts registados via "hidden" SwiftUI Buttons (frame 0×0, opacity 0) com `.keyboardShortcut` em TranslationPanelView.swift. Esc/⌘W chamam novo `TranslationViewModel.dismiss()` que cancela o `currentTask`, limpa input/output/error — depois `NSApp.keyWindow?.performClose(nil)` esconde a janela (não destrói, por `isReleasedWhenClosed = false`). ⌘C reutiliza o handler do botão Copy existente.
+
+Extra (não no spec original mas pedido durante implementação): adicionado botão "?" (`questionmark.circle`) no canto direito do header que abre um popover SwiftUI listando todos os atalhos (⌘C, Esc, ⌘W, ⌘Q) com as teclas estilizadas em monospace dentro de cápsulas. Substitui o tooltip plano por uma cheatsheet sempre acessível e à prova de descoberta.
+
+- [x] [agent] ⌘C copia última tradução completa para clipboard
+- [x] [agent] Esc com painel focado: cancela TranslationStream em flight + fecha painel
+- [x] [agent] ⌘W comporta-se como Esc
+- [x] [agent] Re-abrir via MenuBarExtra mostra painel com state limpo (dismiss() wipa state, janela é a mesma instância retida)
+- [x] [agent] Limpar input (apagar tudo) limpa output também (whitespace-trimmed; cobre "   \n  " como vazio)
+- [x] [agent] Testes: gesto de cancellation propaga UI → TranslationStream.cancel() (test_dismissCancelsInFlightTranslation)
+- [x] [agent] Botão "?" no header com popover de atalhos (extra pedido pelo user, smoke-testado a verde)
+- [x] Demo: smoke test confirmado pelo user — atalhos e popover funcionam
+
+## Phase 13: T13 — Real-Mac smoke test
+STATUS: COMPLETE
+Type: HITL
+Blocked by: Phase 12 (T12)
+PRD: docs/prds/live-streaming-translation.md
+Stories: (todas)
+
+What to build: Validação manual end-to-end no Mac do utilizador com Ollama + Tower-Plus-9B instalados de verdade. Confirma latências reais, qualidade, error UX, integration com macOS.
+
+Smoke-test checklist (HITL):
+- [x] Ollama instalado e a correr (`ollama serve`); `ollama list` mostra `tower-plus-9b:latest`
+- [x] Lançar Fluentify; Cold Start visível na primeira tradução; modelo carrega; primeiro token aparece em <20 s
+- [x] Escrever "Hello, can you ping me?" → tradução live em PT-PT aparece
+- [x] Mid-typing, expandir input → cancellation da request anterior visível; nova tradução streama (sem interleaving)
+- [x] Matar daemon Ollama (`brew services stop ollama` + `pkill -9 -f ollama`) → próxima mudança mostra banner "ollama serve" actionável
+- [x] Banner "ollama pull" (model not pulled) — saltado: já validado em T8 com modelo fantasma; path de código intacto
+- [x] Validar ⌘C copia output (toast confirma); Esc fecha + cancela; ⌘W idêntico; popover de atalhos no `?`
+- [x] Validar menu-bar icon abre/foca + right-click "Quit Fluentify"
+- [x] Sign-off final: qualidade PT-PT + feel + latências OK → MVP funcional
+
+Bugs/refinamentos descobertos no smoke test (mergidos com T13, padrão T5+T6/T7):
+
+1. **Swap real (round-trip)**: `swapDirection()` move `outputText` → `inputText` e re-translata na direcção inversa. Antes só virava a label.
+   Teste: `test_swapDirectionMovesOutputToInputAndRetranslatesInReverse`.
+
+2. **Header redesign**: removido `headerRow`. `languageRow` ganhou duas dropdowns (source à direita, target à esquerda, swap entre) com labels "English" / "Portuguese (Portugal)". `?` desceu para o footer (canto direito). Tudo respeita `isTranslating` (disabled durante stream).
+
+3. **Auto-detect sempre prevalece**: apagado `sourceOverride` sticky por completo (e `clearDirectionOverride`, `isDirectionManuallyOverridden`). Detector corre em cada keystroke, picker UI reflete a detecção. Picker click flipa via swap (round-trip). Bug "se meter EN no picker e escrever PT, fica preso em EN" resolvido.
+   Teste: `test_detectorAlwaysWinsOverPriorPickerSelection`.
+
+4. **Picker sticky em input vazio**: nova `emptyInputSourceOverride` — só efectiva quando `inputText` está trimmed-vazio. Permite pré-seleccionar PT/EN antes de escrever. Quando chega conteúdo, detector toma conta e a sticky é descartada (não ressurge ao limpar).
+   Teste: `test_selectSourceLanguage_whileInputIsEmpty_isStickyUntilUserTypes`.
+
+5. **Typography adaptativa**: novo módulo `FluentifyCore/Typography.swift` com `contentFontSize(forCharacterCount:)` (28pt curto → 13pt longo, breakpoints 30/100/400) e `screenScaleMultiplier(forScreenWidth:)` (1.0 → 1.5 conforme largura do ecrã). Wire na view aplica aos fonts input/output (cada lado escala independentemente) + chrome (ícones, captions, picker, padding, column min-height). 9 testes table-driven.
+
+6. **`isTranslating` flag**: nova property `@Observable` no ViewModel, true durante o `consumeStream` activo (com generation guard no defer). View desactiva swap, dropdowns e Copy quando true.
+   Teste: `test_isTranslating_reflectsInFlightRequest`.
+
+7. **Warm-up no launch**: `TranslatorProtocol` ganhou `warmUp() async throws` (default no-op via extension). `OllamaClient.warmUp()` faz POST a `/api/generate` com prompt vazio + `keep_alive: "5m"`. `TranslationViewModel.warmUp()` latches `gate.markFirstTokenReceived()` no sucesso. `FluentifyApp` chama via `.task { try? await viewModel.warmUp() }`. Primeiro request real do utilizador já não vê cold-start. Falha encaminhada para `errorMessage`.
+   Teste: `test_warmUp_latchesGateWarmWithoutVisibleColdStart`.
+
+8. **Cache de input traduzido**: `lastTranslatedTrimmedInput` — `consumeStream` skipa o request se o trimmed input é idêntico ao último traduzido com sucesso. Resolve "carregar espaço re-traduz tudo". Limpo quando input fica vazio.
+   Teste: `test_consumeStream_skipsReTranslation_whenTrimmedInputUnchanged`.
+
+9. **Viewport cortado em 4K / após remoção do header**: `WindowGroup` minHeight 360 → 480, e ambas dimensões agora multiplicadas por `screenScale` para grow proporcional em monitores grandes.
+
+10. **Polish**: direction label `EN → PT-PT` / `PT-PT → EN` → `EN → PT` / `PT → EN` (entretanto removida com header). Toast "Copied to clipboard" → "Translation copied to clipboard" (claro qual lado foi copiado).
+
+Test suite: 44 → 58 verdes (45 ViewModel adições + 9 Typography − 2 testes obsoletos do override sticky).
+
+## Phase 14: Voice Input (Push-to-Talk)
+STATUS: INCOMPLETE
+Type: (TBD quando PRD escrito)
+Blocked by: Phase 13 (T13)
+PRD: (a escrever)
+
+- [ ] [needs-info] PRD para Voice Input feature
+
+## Phase 15: User Glossary
+STATUS: INCOMPLETE
+Type: (TBD quando PRD escrito)
+Blocked by: Phase 13 (T13)
+PRD: (a escrever)
+
+- [ ] [needs-info] PRD para User Glossary feature
+
+## Phase 16: Translation History (optional)
+STATUS: INCOMPLETE
+Type: (TBD quando PRD escrito)
+Blocked by: Phase 13 (T13)
+PRD: (a escrever, pode ser pulado por completo)
+
+- [ ] [needs-info] Decidir se Translation History vale a pena construir
+
+## Wontfix
+
+- [ ] Document mode (PDF/.docx/.srt) — out of scope per CONTEXT.md e PRD live-streaming-translation
+- [ ] Global hotkey — out of scope per ADR 0003
+- [ ] Auto-install/auto-start Ollama — out of scope per BYO posture (CONTEXT.md)
+- [ ] Read clipboard / replace selection / auto-paste output — out of scope (anti-magia, CONTEXT.md)
+- [ ] Automatic segmentation of input >32k tokens — out of scope (raro em personal use, mostra erro)
+- [ ] ⌘Enter como trigger explícito — out of scope per ADR 0001 (Live Streaming substitui)
+- [ ] Two-pass pipeline no MVP — diferido para fase futura, só se single-pass mostrar flatness empírica
